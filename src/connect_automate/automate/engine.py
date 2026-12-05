@@ -15,7 +15,7 @@ not who the caller is.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -356,6 +356,7 @@ class WorkflowEngine:
         source: SourceBinding,
         event: Event,
         now: datetime,
+        refresh_authority: Callable[[], None] | None = None,
     ):
         """Private shared transaction path; callers must establish submission authority.
 
@@ -364,6 +365,10 @@ class WorkflowEngine:
         """
 
         def select():
+            # The store invokes selection only for a new decision, after
+            # acquiring its writer lock. Replays cannot create workflow effects.
+            if refresh_authority is not None:
+                refresh_authority()
             matches = []
             for definition in workflow.definitions:
                 trigger = definition.trigger

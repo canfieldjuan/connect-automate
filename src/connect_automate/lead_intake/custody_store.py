@@ -171,10 +171,10 @@ class SourceCustodyStore:
         return result
 
     @_boundary
-    def admit_bound(self, request, raw):
+    def admit_bound(self, request, raw, *, _form=False):
         request = _request(request, "upload")
         admission = SourceAdmission(self._store, clock=self._clock)
-        return admission._admit_managed(request, raw, incarnation=self._incarnation)
+        return admission._admit_managed(request, raw, incarnation=self._incarnation, form=_form)
 
     @_boundary
     def revalidate_existing(self, request, raw, *, admission_id):
@@ -194,3 +194,12 @@ class SourceCustodyStore:
         request = _request(request, "resume")
         content = SourceContent(self._store, clock=self._clock)
         return content._read_retained(request, incarnation=self._incarnation)
+
+    @_boundary
+    def _authorize_form(self, request):
+        """Read and reauthorize the exact retained form in one source transaction."""
+        request = _request(request, "resume")
+        content = SourceContent(self._store, clock=self._clock)
+        return content._read_retained(
+            request, incarnation=self._incarnation, authorize_form=True
+        )

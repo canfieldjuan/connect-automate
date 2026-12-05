@@ -323,6 +323,7 @@ class PackRuntime:
     ) -> SourceHandoffResult:
         """One preparation boundary and one persisted workflow completion path."""
         from ..lead_intake.auth import SourceAuthenticationError
+        from ..lead_intake.content import SourceContentUnavailable
         from ..lead_intake.results import (
             SourceHandoffResult,
             SourceHandoffUnknown,
@@ -376,6 +377,15 @@ class PackRuntime:
                 self._host.require_license()
                 if custody is not None:
                     custody._check_runtime()
+                form = custody is not None and custody.leads is not None
+                authority = {}
+                if form:
+                    workflow_refusals += (SourceAuthenticationError, SourceContentUnavailable)
+
+                    def refresh_authority():
+                        custody._authorize_form(request, prepared.event.source_receipt)
+
+                    authority["refresh_authority"] = refresh_authority
                 outcome = self._engine._admit_event(
                     self._pack.workflow,
                     subject=self._subject,
@@ -385,6 +395,7 @@ class PackRuntime:
                     source=self._event_bindings[binding],
                     event=prepared.event,
                     now=prepared.now,
+                    **authority,
                 )
 
                 def result_from_snapshot():
@@ -408,6 +419,9 @@ class PackRuntime:
                             **_workflow_projection(outcome, receipt.actions),
                         )
                     )
+
+                if form:
+                    return result_from_snapshot()
 
                 # Validate a real persisted projection before allowing any delivery.
                 result_from_snapshot()

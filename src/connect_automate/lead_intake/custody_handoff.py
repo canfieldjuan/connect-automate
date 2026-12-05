@@ -44,10 +44,11 @@ from .custody_protocol import (
     parse_untrusted_request,
 )
 from .custody_store import SourceCustodyStore
+from .form_record import LeadReference, _LeadStore
 from .handoff import _prepared_source, _source_for_binding
 from .receipts import ReceiptReference
 from .results import SourceHandoffLookup, SourceHandoffResult, SourceHandoffUnknown
-from .source import _canonical
+from .source import _canonical, _Closed
 from .source_store import (
     CustodyObservation,
     CustodyStatusObservation,
@@ -109,6 +110,24 @@ def _encoded_status_v1_2(result):
     return result
 
 
+class _FormComplete(_Closed):
+    status: Literal["completed"] = "completed"
+    lead: LeadReference
+    source_receipt: ReceiptReference
+
+
+class _FormIncomplete(_Closed):
+    status: Literal["incomplete"] = "incomplete"
+    handoff_id: UuidV4
+    reason: Literal["source_unavailable", "workflow_no_match"]
+
+
+def _resume_reference(request: UploadRequest | ResumeRequest) -> ResumeRequest:
+    if isinstance(request, ResumeRequest):
+        return request
+    return ResumeRequest.model_validate(request.model_dump() | {"operation": "resume"})
+
+
 @dataclass(frozen=True, repr=False)
 class _CustodyHandoff:
     runtime: PackRuntime
@@ -116,6 +135,7 @@ class _CustodyHandoff:
     route: RouteReference
     enrolled_machine_id: str
     clock: Callable[[], datetime]
+    leads: _LeadStore | None = None
     _source: SourceBinding = field(init=False)
     _route_digest: str = field(init=False)
     _owner: object = field(init=False)
@@ -129,6 +149,7 @@ class _CustodyHandoff:
                 or type(self.custody) is not SourceCustodyStore
                 or not callable(self.clock)
                 or not callable(self.custody._clock)
+                or (self.leads is not None and type(self.leads) is not _LeadStore)
             ):
                 raise ValueError("invalid trusted configuration")
             route = RouteReference.model_validate(self.route)
@@ -164,6 +185,10 @@ class _CustodyHandoff:
             != (scope.host_id, scope.organization_id)
         ):
             raise EventBindingError()
+        if self.leads is not None and (
+            self.leads.scope.host_id, self.leads.scope.organization_id
+        ) != (scope.host_id, scope.organization_id):
+            raise EventBindingError()
 
     def _checked_request(self, request, expected_type):
         self._check_runtime()
@@ -193,11 +218,19 @@ class _CustodyHandoff:
     def _prepare(self, request: UploadRequest, raw: bytes):
         request = self._checked_request(request, UploadRequest)
         parsed = _source_for_binding(self._source, raw)
-        admitted = self.custody.admit_bound(request, raw)
+        form = {"_form": True} if self.leads is not None else {}
+        admitted = self.custody.admit_bound(request, raw, **form)
         return _prepared_source(self._source, parsed, admitted, self.clock)
 
     def _prepare_resume(self, request: ResumeRequest):
+        return self._retained(request)[1]
+
+    def _retained(self, request: ResumeRequest):
         request = self._checked_request(request, ResumeRequest)
+        if self.leads is not None:
+            raw, admitted = self.custody._authorize_form(request)
+            parsed = _source_for_binding(self._source, raw)
+            return raw, _prepared_source(self._source, parsed, admitted, self.clock)
         facts = self.custody.observe(
             handoff_id=request.handoff_id,
             scope=request.scope,
@@ -217,21 +250,65 @@ class _CustodyHandoff:
             or admitted.content_state != "retained"
         ):
             raise SourceStoreUnavailable()
-        return _prepared_source(self._source, parsed, admitted, self.clock)
+        return raw, _prepared_source(self._source, parsed, admitted, self.clock)
+
+    def _authorize_form(self, request, receipt: ReceiptReference) -> bytes:
+        # Called only after acquiring the downstream writer. Source validation
+        # samples authority and the retained content under the source owner.
+        raw, prepared = self._retained(_resume_reference(request))
+        self.runtime._host.require_license()
+        if prepared.event.source_receipt != receipt:
+            raise SourceStoreUnavailable()
+        return raw
+
+    def _complete_form(
+        self, request, workflow: SourceHandoffResult | SourceHandoffLookup, leads: _LeadStore
+    ) -> _FormComplete | _FormIncomplete:
+        if workflow.workflow_outcome == "no_match":
+            return _FormIncomplete(handoff_id=request.handoff_id, reason="workflow_no_match")
+
+        def authorize():
+            return self._authorize_form(request, workflow.source_receipt), workflow
+
+        try:
+            lead = leads.commit(authorize=authorize)
+        except SourceContentUnavailable:
+            return _FormIncomplete(handoff_id=request.handoff_id, reason="source_unavailable")
+        return _FormComplete(lead=lead, source_receipt=workflow.source_receipt)
+
+    def _run(
+        self, request: UploadRequest | ResumeRequest, workflow: Callable[[], SourceHandoffResult]
+    ) -> SourceHandoffResult | _FormComplete | _FormIncomplete:
+        try:
+            result = workflow()
+        except SourceContentUnavailable:
+            if self.leads is None:
+                raise
+            return _FormIncomplete(handoff_id=request.handoff_id, reason="source_unavailable")
+        if self.leads is None:
+            return result
+        return self._complete_form(request, result, self.leads)
 
     def submit(self, *, request: UploadRequest, raw_source_bytes: bytes):
-        return self.runtime._submit_custody_source(
-            custody=self, request=request, raw_source_bytes=raw_source_bytes
+        return self._run(
+            request,
+            lambda: self.runtime._submit_custody_source(
+                custody=self, request=request, raw_source_bytes=raw_source_bytes
+            ),
         )
 
     def resume(self, *, request: ResumeRequest):
-        return self.runtime._resume_custody_source(custody=self, request=request)
+        return self._run(
+            request, lambda: self.runtime._resume_custody_source(custody=self, request=request)
+        )
 
-    def recover(self, *, request: ResumeRequest) -> SourceHandoffLookup | SourceHandoffResult:
+    def recover(
+        self, *, request: ResumeRequest
+    ) -> SourceHandoffLookup | SourceHandoffResult | _FormComplete | _FormIncomplete:
         """Observe committed history before attempting one freshly authorized resume.
 
-        The two owners finish separate read snapshots. Neither observation is an
-        authorization lease; only a valid not-found may enter the existing resume.
+        The two owners finish separate read snapshots. A committed form workflow
+        enters only the lead writer, which reauthorizes the retained source.
         """
         try:
             request = self._checked_request(request, ResumeRequest)
@@ -256,8 +333,10 @@ class _CustodyHandoff:
                 expected_payload_digest=facts.capture.payload_digest,
             )
             found = _historical_lookup(facts, found)
-            if found.workflow_outcome != "not_found":
-                return found
+        except SourceContentUnavailable:
+            if self.leads is None:
+                raise
+            return _FormIncomplete(handoff_id=request.handoff_id, reason="source_unavailable")
         except (SourceStoreUnavailable, SourceStoreUncertain):
             pass
         except (
@@ -266,13 +345,16 @@ class _CustodyHandoff:
             EventConflict,
             PackVersionError,
             AutomateLicenseError,
-            SourceContentUnavailable,
             SourceStoreError,
         ):
             raise
         except Exception:
             pass
         else:
+            if found.workflow_outcome != "not_found":
+                if self.leads is None:
+                    return found
+                return self._complete_form(request, found, self.leads)
             # No reused observation, refreshed fence, retry or post-failure lookup.
             return self.resume(request=request)
         raise SourceHandoffUnknown()

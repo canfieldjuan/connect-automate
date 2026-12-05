@@ -28,9 +28,9 @@ def composition(runtime, access, prepared, **changes):
     return _CustodyHandoff(**values)
 
 
-def prepare(runtime, access, value=None, *, phase="bound"):
+def prepare(runtime, access, value=None, *, phase="bound", signer=None):
     value = envelope() if value is None else value
-    raw = resign(value)
+    raw = resign(value, signer)
     data = managed_request(value).model_dump()
     data["payload"]["route"].update(
         pack_id=runtime.pack.pack_id, pack_version=runtime.pack.pack_version

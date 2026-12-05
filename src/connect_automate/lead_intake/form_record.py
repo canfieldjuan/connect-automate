@@ -6,15 +6,15 @@ import sqlite3
 from collections.abc import Callable
 from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from uuid import uuid4
 
-from pydantic import Field
+from pydantic import Field, TypeAdapter
 
 from ..entitlement import UuidV4
 from .form import FormFields, FormInputError, parse_synthetic_form
 from .receipts import ReceiptReference
-from .results import SourceHandoffResult
+from .results import SourceHandoffLookup, SourceHandoffResult
 from .source import (
     Digest,
     FormPayload,
@@ -35,6 +35,9 @@ from .source_store import (
     _PrivateDatabaseFile,
 )
 
+_WORKFLOW_PROOF = TypeAdapter(
+    Annotated[SourceHandoffResult | SourceHandoffLookup, Field(discriminator="schema_name")]
+)
 _DEFAULT_LABELS = ("New", "In progress", "Closed")
 _SOURCE_COLUMNS = tuple(SourceIdentity.model_fields)
 _UNIQUE_COLUMNS = ", ".join(("organization_id", *_SOURCE_COLUMNS))
@@ -217,17 +220,17 @@ class _LeadStore(_PrivateDatabaseFile):
             ).fetchone()
             return _LeadRecord.model_validate_json(row[0]) if row else None
 
-    def _candidate(self, raw: bytes, workflow: SourceHandoffResult):
-        workflow = SourceHandoffResult.model_validate(workflow, by_name=True)
+    def _candidate(self, raw: bytes, workflow: SourceHandoffResult | SourceHandoffLookup):
+        workflow = _WORKFLOW_PROOF.validate_python(workflow, by_name=True)
         source = parse_untrusted_source(raw)
         payload = source.payload
-        receipt = workflow.source_receipt
         if (
             not isinstance(payload, FormPayload)
             or workflow.workflow_outcome != "accepted"
             or workflow.actions
         ):
             raise LeadRecordRefused()
+        receipt = workflow.source_receipt
         if (
             receipt.host_id,
             receipt.organization_id,
@@ -256,7 +259,7 @@ class _LeadStore(_PrivateDatabaseFile):
 
     @_boundary
     def commit(
-        self, *, authorize: Callable[[], tuple[bytes, SourceHandoffResult]]
+        self, *, authorize: Callable[[], tuple[bytes, SourceHandoffResult | SourceHandoffLookup]]
     ) -> LeadReference:
         """Called only by trusted host composition after both earlier commits.
 
