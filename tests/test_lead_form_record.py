@@ -174,6 +174,7 @@ def test_exact_and_changed_delivery_replay_keep_first_receipt(writer):
     original = writer.read(reference.lead_id)
     before = dump(writer)
     assert writer.commit(authorize=lambda: first) == reference
+    assert dump(writer) == before
 
     changed = form_envelope()
     changed["payload"]["event_id"] = OTHER
@@ -183,7 +184,10 @@ def test_exact_and_changed_delivery_replay_keep_first_receipt(writer):
     assert rotated[1].source_receipt != original.source_receipt
     assert writer.commit(authorize=lambda: rotated) == reference
     assert writer.read(reference.lead_id) == original
-    assert dump(writer) == before
+    assert writer.completed_reference(original.source, rotated[1].source_receipt) == reference
+    recorded = dump(writer)
+    assert writer.commit(authorize=lambda: rotated) == reference
+    assert dump(writer) == recorded
 
 
 @pytest.mark.parametrize(
@@ -572,3 +576,72 @@ def test_commit_acknowledgement_loss_returns_the_existing_lead(writer, monkeypat
     reference = writer.commit(authorize=lambda: authorized)
     assert writer.read(reference.lead_id).source_receipt == authorized[1].source_receipt
     assert dump(writer) == before
+
+
+def test_legacy_lead_file_can_read_original_completion_and_record_redelivery(writer, private_root):
+    from connect_automate.lead_intake.form_record import _LeadStore
+
+    raw, result = facts()
+    reference = writer.commit(authorize=lambda: (raw, result))
+    original = writer.read(reference.lead_id)
+    legacy = _LeadStore(
+        private_root / "legacy-leads.sqlite3",
+        private_root=private_root,
+        **writer.scope.model_dump(),
+    )
+    legacy._create()
+    with database(legacy.path) as db:
+        db.executescript(
+            "\n".join(
+                line
+                for line in dump(writer)
+                if not line.startswith("CREATE TABLE lead_deliveries ")
+            )
+        )
+    assert legacy.completed_reference(original.source, original.source_receipt) == reference
+    redelivery = facts()
+    replay_receipt = redelivery[1].source_receipt
+    assert legacy.completed_reference(original.source, replay_receipt) is None
+    assert legacy.commit(authorize=lambda: redelivery) == reference
+    assert legacy.completed_reference(original.source, replay_receipt) == reference
+    assert legacy.read(reference.lead_id) == original
+
+
+@pytest.mark.parametrize("damage", ["lead_id", "receipt"])
+def test_corrupt_duplicate_delivery_proof_cannot_redirect_the_lead(writer, damage):
+    from connect_automate.lead_intake.source_store import SourceStoreUnavailable
+
+    first = facts()
+    reference = writer.commit(authorize=lambda: first)
+    source = writer.read(reference.lead_id).source
+    replay = facts()
+    writer.commit(authorize=lambda: replay)
+    receipt = replay[1].source_receipt
+
+    other_value = form_envelope()
+    other_value["payload"]["source"]["message_id"] = "other-message"
+    other_ref = writer.commit(authorize=lambda: facts(other_value))
+    with database(writer.path) as db:
+        if damage == "lead_id":
+            db.execute("UPDATE lead_deliveries SET lead_id=?", (other_ref.lead_id,))
+        else:
+            db.execute(
+                "UPDATE lead_deliveries SET receipt=json_set(receipt, '$.payload_digest', ?)",
+                ("a" * 64,),
+            )
+    with pytest.raises(SourceStoreUnavailable):
+        writer.completed_reference(source, receipt)
+    with pytest.raises(SourceStoreUnavailable):
+        writer.commit(authorize=lambda: replay)
+
+
+@pytest.mark.parametrize("field", ["host_id", "organization_id", "namespace_id"])
+def test_completion_lookup_rejects_receipt_outside_source_scope(writer, field):
+    from connect_automate.lead_intake.form_record import LeadRecordRefused
+
+    raw, result = facts()
+    reference = writer.commit(authorize=lambda: (raw, result))
+    record = writer.read(reference.lead_id)
+    wrong = record.source_receipt.model_copy(update={field: OTHER})
+    with pytest.raises(LeadRecordRefused):
+        writer.completed_reference(record.source, wrong)

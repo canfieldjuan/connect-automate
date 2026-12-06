@@ -5,6 +5,7 @@ supplies its previously retained store incarnation; this facade never enrolls on
 """
 
 from .admission import SourceAdmission
+from .auth import SourceAuthenticationError
 from .content import SourceContent
 from .custody_protocol import (
     CaptureReference,
@@ -171,10 +172,10 @@ class SourceCustodyStore:
         return result
 
     @_boundary
-    def admit_bound(self, request, raw):
+    def admit_bound(self, request, raw, *, _form=False):
         request = _request(request, "upload")
         admission = SourceAdmission(self._store, clock=self._clock)
-        return admission._admit_managed(request, raw, incarnation=self._incarnation)
+        return admission._admit_managed(request, raw, incarnation=self._incarnation, form=_form)
 
     @_boundary
     def revalidate_existing(self, request, raw, *, admission_id):
@@ -194,3 +195,27 @@ class SourceCustodyStore:
         request = _request(request, "resume")
         content = SourceContent(self._store, clock=self._clock)
         return content._read_retained(request, incarnation=self._incarnation)
+
+    @_boundary
+    def _authorize_form(self, request):
+        """Read and reauthorize the exact retained form in one source transaction."""
+        request = _request(request, "resume")
+        content = SourceContent(self._store, clock=self._clock)
+        return content._read_retained(
+            request, incarnation=self._incarnation, authorize_form=True
+        )
+
+    @_boundary
+    def _purged_form_receipt(self, request):
+        """Read the exact bound receipt after terminal purge, without reading the bytes."""
+        request = _request(request, "resume")
+        with self._store._read_snapshot(expected_incarnation=self._incarnation) as db:
+            facts = self._store._custody_request_state(db, request)
+            if facts is None or facts.content_state != "purged":
+                return None
+            prepared, _ = self._store._custody_intent(db, request.handoff_id)
+        # The persisted admitted upload has generation 1. Terminal purge
+        # closes the fence; its original reference may read completion only.
+        if request.expected_fence_generation not in (1, facts.fence_generation):
+            raise SourceAuthenticationError()
+        return facts.receipt, prepared.payload.source

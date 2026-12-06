@@ -18,6 +18,7 @@ from pydantic import BeforeValidator, Field
 
 from ..entitlement import UuidV4
 from .auth import SourceAuthenticationError, authenticate_source
+from .form import FormInputError, parse_synthetic_form
 from .receipts import ReceiptReference
 from .source import (
     MAX_SOURCE_BYTES,
@@ -151,24 +152,34 @@ class SourceAdmission:
         return result
 
     @_boundary
-    def _admit_managed(self, request, raw, *, incarnation, existing_admission=None):
+    def _admit_managed(
+        self, request, raw, *, incarnation, existing_admission=None, form=False
+    ):
         self._raw(raw)
         with self._store._transaction() as db:
             self._store._incarnation(db, incarnation)
-            result = self._admit(db, raw, request, existing_admission)
+            result = self._admit(db, raw, request, existing_admission, form=form)
         return result
 
-    def _admit(self, db, raw, request=None, existing_admission=None):
+    def _admit(self, db, raw, request=None, existing_admission=None, *, form=False):
         """Single content/receipt writer for legacy, fenced and retained replay."""
         authority, _ = self._store._authority(db)
         first = authenticate_source(
             raw, trust=authority, now=self._store._check_clock(db, self._clock())
         )
         payload = first.source.payload
-        # The V2 wire format can be signed now. It enters custody only once
-        # the form parser is available here, before the first write.
-        if isinstance(payload, FormPayload):
+        # The managed host chooses the route, and the signed type must agree.
+        # The legacy raw admission route cannot supply this host setting.
+        if isinstance(payload, FormPayload) is not form:
             raise SourceAuthenticationError()
+        if isinstance(payload, FormPayload):
+            malformed = False
+            try:
+                parse_synthetic_form(payload.snapshot)
+            except FormInputError:
+                malformed = True
+            if malformed:
+                raise SourceAuthenticationError()
         if request is None:
             self._store._unreserved_event(db, first.namespace_id, payload.event_id)
         else:

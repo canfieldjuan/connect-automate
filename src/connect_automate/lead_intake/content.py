@@ -81,11 +81,16 @@ class SourceContent:
         return raw
 
     @_boundary
-    def _read_retained(self, request, *, incarnation) -> bytes:
+    def _read_retained(self, request, *, incarnation, authorize_form=False):
+        admitted = None
         with self._store._transaction() as db:
             self._store._incarnation(db, incarnation)
             facts = self._store._custody_request_state(db, request)
             if facts is None:
+                raise SourceContentUnavailable()
+            # Form recovery reports a terminal content loss even if the purge
+            # also advanced the fence. Retained bytes still require its exact fence.
+            if authorize_form and facts.content_state == "purged":
                 raise SourceContentUnavailable()
             if facts.fence_generation != request.expected_fence_generation:
                 raise SourceAuthenticationError()
@@ -96,9 +101,20 @@ class SourceContent:
             ):
                 raise SourceContentUnavailable()
             raw = self._read_in_transaction(db, facts.receipt.admission_id)
+            if raw is not None and authorize_form:
+                try:
+                    admitted = self._custody._admit(
+                        db, raw, request, facts.receipt.admission_id, form=True
+                    )
+                except SourceAuthenticationError:
+                    # An exact retained read can cross the deadline while
+                    # parsing or verifying. The content owner settles expiry.
+                    raw = self._read_in_transaction(db, facts.receipt.admission_id)
+                    if raw is not None:
+                        raise
         if raw is None:
             raise SourceContentUnavailable()
-        return raw
+        return (raw, admitted) if authorize_form else raw
 
     def _read_in_transaction(self, db, ident):
         """Shared validation, clock and terminal-expiry owner for both readers."""
