@@ -501,3 +501,117 @@ def test_license_is_checked_after_retained_source_returns(form_case, monkeypatch
     with pytest.raises(AutomateLicenseError):
         restored.recover(request=resumed(intent, upload))
     assert committed(form_case) == (1, 1, 0)
+
+
+@pytest.mark.parametrize("loss", ["expired", "purged"])
+def test_lost_lead_reply_recovers_original_after_source_loss(form_case, monkeypatch, loss):
+    from connect_automate.lead_intake import custody_handoff
+
+    handoff, intent, upload, raw = prepare_case(form_case)
+
+    def lose_reply(**values):
+        raise SourceStoreUncertain()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(custody_handoff, "_FormComplete", lose_reply)
+        with pytest.raises(SourceStoreUncertain):
+            handoff.submit(request=upload, raw_source_bytes=raw)
+    assert committed(form_case) == (1, 1, 1)
+    (lead_id,) = lead_ids(form_case[2])
+    original = form_case[2].read(lead_id).reference
+
+    owner = form_case[1]
+    deadline = datetime.fromisoformat(upload.payload.capture.recovery_deadline)
+    clock = (lambda: deadline) if loss == "expired" else (lambda: NOW)
+    if loss == "purged":
+        SourceContent(owner, clock=clock).purge_message(intent.payload.source, cutoff=NOW)
+    reopened = opened(form_case, intent, clock)
+    monkeypatch.setattr(reopened.runtime._engine, "_admit_event", forbidden)
+    recovered = reopened.recover(request=resumed(intent, upload))
+    assert recovered.status == "completed"
+    assert recovered.lead == original
+    assert reopened.resume(request=resumed(intent, upload)) == recovered
+    assert counts(owner) == (1, 0, 1)
+    assert committed(form_case) == (1, 1, 1)
+
+
+@pytest.mark.parametrize("binding", ["same", "conflicting"])
+def test_purged_redelivery_needs_its_own_completed_binding(form_case, monkeypatch, binding):
+    from connect_automate.lead_intake.form_record import LeadRecordConflict
+
+    first, _, upload, raw = prepare_case(form_case)
+    original = first.submit(request=upload, raw_source_bytes=raw)
+    value = form_envelope(FORM_BYTES if binding == "same" else FORM_BYTES + b" changed")
+    value["payload"]["event_id"] = str(uuid4())
+    value["payload"]["watcher_event_id"] = "d" * 64
+    handoff, intent, upload, raw = prepare_case(form_case, value)
+    if binding == "same":
+        assert handoff.submit(request=upload, raw_source_bytes=raw).lead == original.lead
+    else:
+        with pytest.raises(LeadRecordConflict):
+            handoff.submit(request=upload, raw_source_bytes=raw)
+
+    SourceContent(form_case[1], clock=lambda: NOW).purge_message(intent.payload.source, cutoff=NOW)
+    reopened = opened(form_case, intent)
+    monkeypatch.setattr(reopened.runtime._engine, "_admit_event", forbidden)
+    recovered = reopened.recover(request=resumed(intent, upload))
+    if binding == "same":
+        assert recovered.status == "completed" and recovered.lead == original.lead
+        assert recovered.source_receipt != original.source_receipt
+    else:
+        assert recovered.status == "incomplete" and recovered.reason == "source_unavailable"
+    assert committed(form_case) == (2, 2, 1)
+
+
+def test_purged_completion_requires_bound_fence_and_current_license(form_case, monkeypatch):
+    handoff, intent, upload, raw = prepare_case(form_case)
+    original = handoff.submit(request=upload, raw_source_bytes=raw)
+    SourceContent(form_case[1], clock=lambda: NOW).purge_message(intent.payload.source, cutoff=NOW)
+    reopened = opened(form_case, intent)
+    with pytest.raises(SourceAuthenticationError) as refused:
+        reopened.recover(request=resumed(intent, upload, generation=3))
+    assert refused.value.__context__ is None
+    assert reopened.recover(request=resumed(intent, upload, generation=2)) == original
+
+    actual = reopened.leads.completed_reference
+    licensed = True
+
+    def after_read(*args):
+        nonlocal licensed
+        lead = actual(*args)
+        licensed = False
+        return lead
+
+    monkeypatch.setattr(AutomateHost, "licensed", lambda self: licensed)
+    monkeypatch.setattr(reopened.leads, "completed_reference", after_read)
+    with pytest.raises(AutomateLicenseError):
+        reopened.recover(request=resumed(intent, upload))
+    assert committed(form_case) == (1, 1, 1)
+
+
+def test_purged_completion_rejects_a_different_custody_receipt(form_case, monkeypatch):
+    handoff, intent, upload, raw = prepare_case(form_case)
+    handoff.submit(request=upload, raw_source_bytes=raw)
+    SourceContent(form_case[1], clock=lambda: NOW).purge_message(intent.payload.source, cutoff=NOW)
+    reopened = opened(form_case, intent)
+    actual = reopened.custody._purged_form_receipt
+
+    def mismatched(request):
+        receipt, source = actual(request)
+        return receipt.model_copy(update={"admission_id": OTHER}), source
+
+    monkeypatch.setattr(reopened.custody, "_purged_form_receipt", mismatched)
+    with pytest.raises(SourceStoreUnavailable) as caught:
+        reopened.recover(request=resumed(intent, upload))
+    assert caught.value.__context__ is None
+    assert committed(form_case) == (1, 1, 1)
+
+
+def test_retired_namespace_does_not_expose_completion_while_content_is_retained(form_case):
+    handoff, intent, upload, raw = prepare_case(form_case)
+    handoff.submit(request=upload, raw_source_bytes=raw)
+    SourceContent(form_case[1], clock=lambda: NOW).retire_namespace(intent.scope.namespace_id)
+    reopened = opened(form_case, intent)
+    result = reopened.recover(request=resumed(intent, upload, generation=2))
+    assert result.status == "incomplete" and result.reason == "source_unavailable"
+    assert counts(form_case[1]) == (1, 1, 1)

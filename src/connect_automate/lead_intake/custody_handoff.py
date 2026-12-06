@@ -273,8 +273,21 @@ class _CustodyHandoff:
         try:
             lead = leads.commit(authorize=authorize)
         except SourceContentUnavailable:
-            return _FormIncomplete(handoff_id=request.handoff_id, reason="source_unavailable")
-        return _FormComplete(lead=lead, source_receipt=workflow.source_receipt)
+            pass
+        else:
+            return _FormComplete(lead=lead, source_receipt=workflow.source_receipt)
+
+        reference = self._checked_request(_resume_reference(request), ResumeRequest)
+        purged = self.custody._purged_form_receipt(reference)
+        if purged is not None:
+            receipt, source = purged
+            if _receipt_reference(receipt) != workflow.source_receipt:
+                raise SourceStoreUnavailable()
+            lead = leads.completed_reference(source, workflow.source_receipt)
+            self.runtime._host.require_license()
+            if lead is not None:
+                return _FormComplete(lead=lead, source_receipt=workflow.source_receipt)
+        return _FormIncomplete(handoff_id=request.handoff_id, reason="source_unavailable")
 
     def _run(
         self, request: UploadRequest | ResumeRequest, workflow: Callable[[], SourceHandoffResult]
@@ -298,6 +311,11 @@ class _CustodyHandoff:
         )
 
     def resume(self, *, request: ResumeRequest):
+        if self.leads is not None:
+            return self.recover(request=request)
+        return self._resume_workflow(request)
+
+    def _resume_workflow(self, request: ResumeRequest):
         return self._run(
             request, lambda: self.runtime._resume_custody_source(custody=self, request=request)
         )
@@ -356,6 +374,8 @@ class _CustodyHandoff:
                     return found
                 return self._complete_form(request, found, self.leads)
             # No reused observation, refreshed fence, retry or post-failure lookup.
+            if self.leads is not None:
+                return self._resume_workflow(request)
             return self.resume(request=request)
         raise SourceHandoffUnknown()
 

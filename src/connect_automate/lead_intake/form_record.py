@@ -55,7 +55,7 @@ _RECORD_KEYS = (
     _json_column("stage_set_id", "$.stage_set_id"),
     _json_column("stage_id", "$.stage_id"),
 )
-_SCHEMA = (
+_BASE_SCHEMA = (
     "CREATE TABLE lead_scope (singleton INTEGER PRIMARY KEY CHECK(singleton=1), "
     "host_id TEXT NOT NULL, organization_id TEXT NOT NULL, owner_id TEXT NOT NULL, "
     "stage_set_id TEXT NOT NULL UNIQUE, UNIQUE(organization_id, stage_set_id)) STRICT",
@@ -69,6 +69,12 @@ _SCHEMA = (
     "REFERENCES lead_scope(organization_id, stage_set_id), "
     "FOREIGN KEY(stage_set_id, stage_id) REFERENCES lead_stages(stage_set_id, stage_id)) STRICT",
 )
+
+_DELIVERIES = (
+    "CREATE TABLE lead_deliveries (admission_id TEXT PRIMARY KEY, receipt TEXT NOT NULL, "
+    "lead_id TEXT NOT NULL REFERENCES leads(lead_id)) STRICT"
+)
+_SCHEMA = (*_BASE_SCHEMA, _DELIVERIES)
 
 
 class LeadRecordRefused(SourceStoreError):
@@ -146,7 +152,7 @@ class _LeadStore(_PrivateDatabaseFile):
                 row[0] for row in db.execute("SELECT sql FROM sqlite_schema WHERE sql IS NOT NULL")
             )
             stage_set_id = None
-            if layout == sorted(_SCHEMA):
+            if layout in (sorted(_BASE_SCHEMA), sorted(_SCHEMA)):
                 row = db.execute(
                     "SELECT host_id, organization_id, owner_id, stage_set_id FROM lead_scope"
                 ).fetchone()
@@ -157,6 +163,8 @@ class _LeadStore(_PrivateDatabaseFile):
                 ):
                     raise SourceStoreUnavailable()
                 stage_set_id = _UUID.validate_python(row[3])
+                if write and layout == sorted(_BASE_SCHEMA):
+                    db.execute(_DELIVERIES)
             elif layout or not initialize:
                 raise SourceStoreUnavailable()
             yield db, stage_set_id
@@ -220,6 +228,60 @@ class _LeadStore(_PrivateDatabaseFile):
             ).fetchone()
             return _LeadRecord.model_validate_json(row[0]) if row else None
 
+    @_boundary
+    def completed_reference(
+        self, source: SourceIdentity, receipt: ReceiptReference
+    ) -> LeadReference | None:
+        """Read a durable completion for this exact custody receipt, excluding fields."""
+        source = SourceIdentity.model_validate(source)
+        receipt = ReceiptReference.model_validate(receipt)
+        if (receipt.host_id, receipt.organization_id, receipt.namespace_id) != (
+            self.scope.host_id,
+            self.scope.organization_id,
+            source.namespace_id,
+        ):
+            raise LeadRecordRefused()
+        encoded = _canonical(receipt.model_dump()).decode()
+        with self._open() as (db, _):
+            row = db.execute(
+                f"SELECT lead_id, json_extract(record, '$.source_receipt') "
+                f"FROM leads WHERE {_SOURCE_LOOKUP}",
+                (receipt.organization_id, *(getattr(source, name) for name in _SOURCE_COLUMNS)),
+            ).fetchone()
+            if row is None:
+                return None
+            lead_id, original_receipt = row
+            if original_receipt != encoded:
+                if (
+                    db.execute(
+                        "SELECT 1 FROM sqlite_schema WHERE name='lead_deliveries'"
+                    ).fetchone()
+                    is None
+                ):
+                    return None
+                prior = db.execute(
+                    "SELECT receipt, lead_id FROM lead_deliveries WHERE admission_id=?",
+                    (receipt.admission_id,),
+                ).fetchone()
+                if prior is None:
+                    return None
+                if prior != (encoded, lead_id):
+                    raise SourceStoreUnavailable()
+            return LeadReference(organization_id=receipt.organization_id, lead_id=lead_id)
+
+    @staticmethod
+    def _record_delivery(db, receipt: ReceiptReference, lead: LeadReference):
+        encoded = _canonical(receipt.model_dump()).decode()
+        db.execute(
+            "INSERT INTO lead_deliveries VALUES (?, ?, ?) ON CONFLICT(admission_id) DO NOTHING",
+            (receipt.admission_id, encoded, lead.lead_id),
+        )
+        if db.execute(
+            "SELECT receipt, lead_id FROM lead_deliveries WHERE admission_id=?",
+            (receipt.admission_id,),
+        ).fetchone() != (encoded, lead.lead_id):
+            raise SourceStoreUnavailable()
+
     def _candidate(self, raw: bytes, workflow: SourceHandoffResult | SourceHandoffLookup):
         workflow = _WORKFLOW_PROOF.validate_python(workflow, by_name=True)
         source = parse_untrusted_source(raw)
@@ -277,6 +339,8 @@ class _LeadStore(_PrivateDatabaseFile):
                 original = _LeadRecord.model_validate_json(row[0])
                 if original.binding != binding:
                     raise LeadRecordConflict()
+                if original.source_receipt != receipt:
+                    self._record_delivery(db, receipt, original.reference)
                 return original.reference
             invalid_form = False
             try:
