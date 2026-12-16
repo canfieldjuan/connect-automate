@@ -23,9 +23,14 @@ BODY = (
 
 
 @pytest.fixture
-def rehearsal(tmp_path, request):
+def source_signer():
+    return Ed25519PrivateKey.generate()
+
+
+@pytest.fixture
+def rehearsal(tmp_path, request, source_signer):
     private_root = make_root.__wrapped__(tmp_path)
-    source, caller, receiver = (Ed25519PrivateKey.generate() for _ in range(3))
+    caller, receiver = Ed25519PrivateKey.generate(), Ed25519PrivateKey.generate()
     value = form_envelope(getattr(request, "param", BODY))
     part = value["payload"]["snapshot"]["part"]
     part["part_id"] = "1"
@@ -34,7 +39,7 @@ def rehearsal(tmp_path, request):
         signing_selector="form",
         raw_message_sha256="4d82637dd34e94a20b09fb8e24e0a92cacc8c83c60f2f96b3ffbe2944a836fb1",
     )
-    raw = resign(value, source)
+    raw = resign(value, source_signer)
     data = managed_request(value).model_dump()
     route = data["payload"]["route"]
     route.update(pack_id=PACK_ID, provider_instance_id=str(uuid4()))
@@ -45,7 +50,7 @@ def rehearsal(tmp_path, request):
     case = provision(
         private_root,
         intent,
-        source.public_key().public_bytes_raw(),
+        source_signer.public_key().public_bytes_raw(),
         caller.public_key().public_bytes_raw(),
         receiver,
     )
@@ -571,3 +576,204 @@ def test_interrupted_control(rehearsal, operation, cut):
             assert answer.fence_generation == 2
         else:
             assert answer.reason == "ready"
+
+
+def test_manifest_close_refuses_reconnect():
+    import secrets
+    from http.client import NotConnected
+    from threading import Thread
+    from types import SimpleNamespace
+
+    import httpx
+    import v1e_channel as ch
+    from cryptography.exceptions import InvalidSignature
+    from v1e_fixture import Loopback
+
+    connections, posts = [], []
+
+    class ClosingManifest(ch.Handler):
+        def setup(self):
+            super().setup()
+            connections.append(self.client_address)
+
+        def send(self, status, body, **proof):
+            self.close_connection = True
+            super().send(status, body, **proof)
+
+        def do_POST(self):
+            # A reconnect must fail even before the second server reads the form.
+            posts.append(self.rfile.read(int(self.headers["Content-Length"])))
+            self.send(400, b"")
+
+    with Loopback(("127.0.0.1", 0), ClosingManifest) as server:
+        server.signer = Ed25519PrivateKey.generate()
+        server.cap = SimpleNamespace(token=secrets.token_urlsafe(32))
+        server.grant, server.manifest, server.until = "run", b"{}", 2**62
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+        thread.start()
+        try:
+            channel = ch.Channel(
+                server.server_address[1],
+                server.grant,
+                Ed25519PrivateKey.generate(),
+                server.signer.public_key(),
+                server.until,
+            )
+            channel.fingerprint = "0" * 64
+            with (
+                httpx.Client(transport=channel, trust_env=False) as client,
+                pytest.raises((NotConnected, InvalidSignature)) as refused,
+            ):
+                client.post(
+                    f"http://127.0.0.1:{channel.port}{ch.JOBS}",
+                    content=BODY,
+                    headers={"Authorization": "Bearer " + server.cap.token},
+                )
+            assert (len(connections), len(posts)) == (1, 0)
+            assert isinstance(refused.value, NotConnected)
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def receiver_payload(reply):
+    import base64
+
+    from connect_automate import connect
+
+    status, data = reply
+    assert status == 200
+    result = connect._JobStatusV2.model_validate_json(data)
+    assert result.status == "completed"
+    (artifact,) = result.result.outputs
+    assert artifact.media_type == cp.RESULT_MEDIA_TYPE
+    payload = base64.b64decode(artifact.payload_base64, validate=True)
+    assert (len(payload), digest(payload)) == (artifact.byte_size, artifact.sha256)
+    return payload
+
+
+def seed_competing_lead(hand, intent, source_signer):
+    from test_lead_custody_store import RESERVATION
+
+    # An independent event for the same physical message wins the real writer first.
+    value = form_envelope(BODY + b" changed")
+    value["payload"].update(event_id=str(uuid4()), watcher_event_id="f" * 64)
+    prior = resign(value, source_signer)
+    data = managed_request(value).model_dump()
+    data["payload"]["route"] = intent.payload.route.model_dump()
+    data["scope"]["route_digest"] = intent.scope.route_digest
+    winning_intent = cp.parse_untrusted_request(encode(data))
+    winning_upload = managed_operation(
+        winning_intent,
+        "upload",
+        wire.capture(prior, value["payload"]["snapshot"]["snapshot_id"]),
+    )
+    hand.custody.register_intent(winning_intent, reservation_expires_at=RESERVATION)
+    hand.custody.bind_upload(winning_upload)
+    hand.submit(request=winning_upload, raw_source_bytes=prior)
+    return winning_intent, winning_upload
+
+
+def fail_store_open(patch, path):
+    import sqlite3
+
+    from test_lead_form_runtime import connection_matches
+
+    # Inject only the I/O failure. The real owners classify it as
+    # SourceHandoffUnknown (workflow lookup) or SourceStoreError (lead).
+    connect = sqlite3.connect
+
+    def fault(locator, **kwargs):
+        if connection_matches(locator, path):
+            raise sqlite3.OperationalError("synthetic store unavailable")
+        return connect(locator, **kwargs)
+
+    patch.setattr(sqlite3, "connect", fault)
+
+
+@pytest.mark.parametrize("case_name", ["journal", "source", "lead", "workflow_io", "lead_io"])
+def test_receiver_translation(rehearsal, source_signer, monkeypatch, case_name):
+    from test_lead_form_runtime import committed, lead_ids
+    from v1e_fixture import opened
+
+    (case, _, _), intent, upload, raw = rehearsal
+    cap = wire.capability(wire.manifest(intent.payload.route), 32123, "a" * 43)
+    with opened(case) as (receiver, workflow):
+        hand = receiver.hand
+        prepare_job, control = wire.prepare(cap, intent)
+        assert (
+            cp.parse_untrusted_result(
+                receiver_payload(receiver.post(prepare_job, intent, control))
+            ).reason
+            == "ready"
+        )
+        upload_job, _ = wire.prepare(cap, upload, raw)
+        winning_intent, winning_upload = intent, upload
+        if case_name == "lead":
+            winning_intent, winning_upload = seed_competing_lead(hand, intent, source_signer)
+        else:
+            receiver.post(upload_job, upload, raw)
+        (lead_id,) = lead_ids(hand.leads)
+        record = hand.leads.read(lead_id)
+        status = managed_operation(
+            winning_intent, "status", winning_upload.payload.capture.model_dump()
+        )
+        before = hand.status_v1_2(request=status)
+        assert before.source_receipt == record.source_receipt
+        assert before.workflow.workflow_outcome == "accepted"
+        original = receiver.jobs.find(upload.job_id)
+        capture = upload.payload.capture.model_dump()
+        if case_name == "journal":
+            req = managed_operation(intent, "upload", capture)
+        elif case_name == "source":
+            req = managed_operation(intent, "settle", capture | {"snapshot_id": str(uuid4())})
+        elif case_name == "lead":
+            req = upload
+        else:
+            req = managed_operation(intent, "resume", capture)
+        job, content = wire.prepare(cap, req, raw)
+        assert receiver.jobs.find(job.job_id) is None
+        uncertain = case_name in ("workflow_io", "lead_io")
+        with monkeypatch.context() as patch:
+            if uncertain:
+                fail_store_open(
+                    patch, workflow.path if case_name == "workflow_io" else hand.leads.path
+                )
+            reply = receiver.post(job, req, content)
+        payload = receiver_payload(reply)
+        parse = (
+            cp.parse_untrusted_status_result_v1_2
+            if req.operation == "upload"
+            else cp.parse_untrusted_result
+        )
+        result = parse(payload)
+        assert result.model_dump() == dict(
+            schema_version="1.2" if req.operation == "upload" else "1.0",
+            status="unresolved",
+            handoff_id=intent.handoff_id,
+            code="unknown" if uncertain else "conflict",
+        )
+        row = receiver.jobs.find(job.job_id)
+        if case_name == "journal":
+            assert row is None
+        else:
+            assert row == (
+                job.request_json,
+                cp.canonical_request(req),
+                None if uncertain else reply[1],
+            )
+            if uncertain:
+                retry = receiver.post(job, req, content)
+                recovered = wire.Recovery.model_validate_json(receiver_payload(retry))
+                assert recovered.outcome.lead == record.reference
+                assert recovered.outcome.source_receipt == record.source_receipt
+                assert receiver.jobs.find(job.job_id)[2] == retry[1]
+            else:
+                assert receiver.get(cap, job.job_id, identity(job, req)) == reply
+        if case_name != "lead":
+            assert original is not None and original[2] is not None
+            assert receiver.jobs.find(upload.job_id) == original
+        assert hand.leads.read(lead_id) == record
+        assert hand.status_v1_2(request=status) == before
+        expected = 2 if case_name == "lead" else 1
+        assert committed((dict(store=workflow), hand._owner, hand.leads)) == (expected, expected, 1)
