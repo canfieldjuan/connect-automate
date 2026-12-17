@@ -794,3 +794,49 @@ def test_receiver_translation(rehearsal, source_signer, monkeypatch, case_name):
         assert hand.status_v1_2(request=status) == before
         expected = 2 if case_name == "lead" else 1
         assert committed((dict(store=workflow), hand._owner, hand.leads)) == (expected, expected, 1)
+
+
+@pytest.mark.parametrize("operation", ["prepare", "settle"])
+def test_precise_control_reply(rehearsal, operation):
+    from base64 import b64decode
+    from datetime import timedelta
+
+    from test_lead_source_auth import NOW
+    from v1e_fixture import opened
+
+    from connect_automate import connect as outer
+
+    def result(payload):
+        reply = outer._JobStatusV2.model_validate_json(payload)
+        (artifact,) = reply.result.outputs
+        return cp.parse_untrusted_result(b64decode(artifact.payload_base64, validate=True))
+
+    (case, _, _), intent, _, _ = rehearsal
+    cap = wire.capability(wire.manifest(intent.payload.route), 32123, "a" * 43)
+    req = intent if operation == "prepare" else managed_operation(intent, "settle")
+    job, control = wire.prepare(cap, req)
+    with opened(case) as (receiver, _):
+        if operation == "settle":
+            initial, body = wire.prepare(cap, intent)
+            receiver.post(initial, intent, body)
+        case["now"] = NOW + timedelta(microseconds=1)
+        try:
+            status, payload = receiver.post(job, req, control)
+        finally:
+            precise = receiver.hand.status_v1_2(request=managed_operation(intent, "status"))
+            print(operation, precise.capture_phase, precise.observed_at)
+            assert precise.capture_phase == (
+                "prepared" if operation == "prepare" else "fenced_empty"
+            )
+            assert precise.observed_at == "2026-10-18T12:30:00.000001Z"
+        assert status == 200
+        assert result(payload) == cp.UnresolvedResult(
+            schema_version="1.0", status="unresolved", code="unknown", handoff_id=req.handoff_id
+        )
+        assert receiver.jobs.find(req.job_id)[2] is None
+        case["now"] = NOW + timedelta(seconds=1)
+        retried = receiver.post(job, req, control)
+        assert retried[0] == 200 and retried[1] != payload
+        assert result(retried[1]).observed_at == "2026-10-18T12:30:01Z"
+        assert result(retried[1]).fence_generation == precise.fence_generation
+        assert receiver.get(cap, req.job_id, identity(job, req)) == retried
