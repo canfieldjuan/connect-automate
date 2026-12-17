@@ -21,6 +21,7 @@ from test_lead_receipt_vocabulary import workflow
 from test_lead_source_auth import NOW, encode, trust_data
 from test_lead_source_store import store
 from test_workflow_receipt_lookup import rows
+from v1e_authority import Authority, grant_id, initialize_access, journal_id
 from v1e_channel import Channel, Handler, digest
 from v1e_receiver import Jobs, Receiver, policy
 from v1e_wire import require
@@ -82,8 +83,16 @@ def provision(root, description, source_key, caller, receiver):
         pack=digest(args["pack_bytes"]),
         grant=digest(args["grant_bytes"]),
     )
-    Jobs.initialize(root / "jobs.sqlite3", digest(encode(scope)))
-    files = [owner.path, leads.path, path, root / "jobs.sqlite3", license_path]
+    initialize_access(root, scope)
+    Jobs.initialize(root / "jobs.sqlite3", journal_id(scope))
+    files = [
+        owner.path,
+        leads.path,
+        path,
+        root / "jobs.sqlite3",
+        root / "access.sqlite3",
+        license_path,
+    ]
     return dict(
         root=root,
         path=path,
@@ -108,34 +117,49 @@ def opened(case, checkpoint=lambda _: None):
         (digest(case["args"]["pack_bytes"]), digest(case["args"]["grant_bytes"]))
         == (scope["pack"], scope["grant"])
     )
-    with Jobs.open(root / "jobs.sqlite3", digest(encode(scope))) as jobs:
+    with Jobs.open(root / "jobs.sqlite3", journal_id(scope)) as jobs:
         owner, leads = store(root), lead_store(root)
         require(owner.read_incarnation() == scope["incarnation"])
         leads.default_stages()
         require(owner.read_authority().key_grants[0].public_key.hex() == scope["source"])
-        now = case.get("now", NOW)
-        gate = entitlement.EntitlementGate.for_test(
+
+        def clock():
+            return case.get("now", NOW)
+
+        class Gate(entitlement.EntitlementGate):
+            def _current_time(self):
+                return clock()
+
+        now = clock()
+        gate = Gate.for_test(
             path=root / entitlement.ENTITLEMENT_FILE_NAME, keyring_document=case["keyring"], now=now
         )
         workflow_store = WorkflowStore(case["path"])
+        host = AutomateHost(entitlement=gate)
+        authority = Authority(case, host, clock, checkpoint)
+        authority.protect(workflow_store, "connection", "workflow")
+        authority.protect(owner, "_transaction", "source")
+        authority.protect(leads, "_open", "lead")
+        with authority.effect("startup"):
+            pass
         runtime = PackRuntime.load(
             **(case["args"] | dict(now=now)),
             store=workflow_store,
-            host=AutomateHost(entitlement=gate),
+            host=host,
             registry=AdapterRegistry.with_defaults(),
-            source_admission=SourceAdmission(owner, clock=lambda: now),
-            source_clock=lambda: now,
+            source_admission=SourceAdmission(owner, clock=clock),
+            source_clock=clock,
         )
-        access = reader(owner, expected_incarnation=scope["incarnation"], clock=lambda: now)
+        access = reader(owner, expected_incarnation=scope["incarnation"], clock=clock)
         hand = _CustodyHandoff(
             runtime=runtime,
             custody=access,
             leads=leads,
-            clock=lambda: now,
+            clock=clock,
             route=cp.RouteReference.model_validate(scope["intent"]["route"]),
             enrolled_machine_id=scope["authority"]["enrolled_machine_id"],
         )
-        yield Receiver(hand, jobs, scope, RESERVATION, checkpoint), workflow_store
+        yield Receiver(hand, jobs, authority, RESERVATION, checkpoint), workflow_store
 
 
 class Loopback(HTTPServer):
@@ -148,8 +172,11 @@ class Loopback(HTTPServer):
         raise RuntimeError("receiver failed") from None
 
 
-def worker(case, registration, pipe, crash):
+def worker(case, registration, pipe, crash, pause):
     def checkpoint(phase):
+        if pause is not None and phase == pause[0] and pause[1].is_set():
+            pause[2].set()
+            assert pause[3].wait(10)
         if phase == "bound" and crash in ("source", "workflow"):
             target = receiver.hand._owner.path if crash == "source" else workflow_store.path
             original = sqlite3.connect
@@ -175,7 +202,7 @@ def worker(case, registration, pipe, crash):
         scope = case["scope"]
         s.receiver = receiver
         prior_leads = lead_ids(receiver.hand.leads)
-        s.grant = digest(encode(scope))
+        s.grant = grant_id(scope)
         s.signer = Ed25519PrivateKey.from_private_bytes(case["signer"])
         s.caller = Ed25519PublicKey.from_public_bytes(bytes.fromhex(scope["caller"]))
         s.until = scope["until"]
@@ -217,7 +244,7 @@ def worker(case, registration, pipe, crash):
 
 
 @contextmanager
-def running(case, root, caller, crash=None):
+def running(case, root, caller, crash=None, *, pause=None):
     ctx = get_context("spawn")
     parent, child = ctx.Pipe()
     directory = root / "local-connect/v2/providers"
@@ -228,7 +255,7 @@ def running(case, root, caller, crash=None):
     else:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     registration = directory / "receiver.json"
-    process = ctx.Process(target=worker, args=(case, registration, child, crash))
+    process = ctx.Process(target=worker, args=(case, registration, child, crash, pause))
     process.start()
     child.close()
     try:
@@ -237,7 +264,7 @@ def running(case, root, caller, crash=None):
         scope = case["scope"]
         channel = Channel(
             port,
-            digest(encode(scope)),
+            grant_id(scope),
             caller,
             Ed25519PublicKey.from_public_bytes(bytes.fromhex(scope["receiver"])),
             scope["until"],
