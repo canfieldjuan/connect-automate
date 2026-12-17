@@ -5,6 +5,7 @@ from contextlib import closing, contextmanager
 from datetime import datetime
 from hashlib import sha256
 
+from pydantic import ValidationError
 from v1e_wire import Recovery, require, response
 
 from connect_automate import connect as c
@@ -106,10 +107,15 @@ def observation(hand, req):
         return result
     if result.status != "resolved":
         return unresolved(req, "unknown")
+    # A 1.0 control cannot express every precise status. Keep the exact
+    # instant or report an uncertain effect without caching a terminal reply.
     data = result.model_dump(by_alias=True)
-    return cp.ResolvedResult.model_validate(
-        data | dict(schema_version="1.0", observed_at=result.observed_at.replace(".000000Z", "Z"))
-    )
+    instant = datetime.fromisoformat(result.observed_at)
+    data.update(schema_version="1.0", observed_at=instant.isoformat().replace("+00:00", "Z"))
+    try:
+        return cp.ResolvedResult.model_validate(data)
+    except ValidationError:
+        raise SourceHandoffUnknown() from None
 
 
 def unresolved(req, code):
