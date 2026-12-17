@@ -179,7 +179,11 @@ def test_replay_after_restart(rehearsal):
             job, _ = wire.prepare(client.capability, intent)
             path = ch.JOBS + "/" + job.job_id
             conn = HTTPConnection("127.0.0.1", channel.port, timeout=5)
-            headers = {"Authorization": "Bearer " + client.capability.token, "X-Nonce": "a" * 64}
+            headers = {
+                "Authorization": "Bearer " + client.capability.token,
+                "X-Nonce": "a" * 64,
+                "X-Deadline": str(channel.until),
+            }
             conn.request("GET", ch.MANIFEST, headers=headers)
             manifest = conn.getresponse()
             proof = ch.challenge(
@@ -393,6 +397,7 @@ def test_startup(rehearsal):
     from copy import deepcopy
     from datetime import UTC, datetime
 
+    from v1e_authority import initialize_access, journal_id
     from v1e_fixture import opened
     from v1e_receiver import Jobs
 
@@ -410,7 +415,8 @@ def test_startup(rehearsal):
         root = case["root"] / attr
         root.mkdir(mode=0o700)
         journal = root / "jobs.sqlite3"
-        Jobs.initialize(journal, digest(encode(case["scope"])))
+        initialize_access(root, case["scope"])
+        Jobs.initialize(journal, journal_id(case["scope"]))
         case["root"] = root
         for name in ("authority.sqlite3", "leads.sqlite3", entitlement.ENTITLEMENT_FILE_NAME):
             shutil.copyfile(base["root"] / name, root / name)
@@ -449,7 +455,11 @@ def test_channel_guards(rehearsal):
     setup, intent, _, _ = rehearsal
     with running(*setup) as (client, channel):
         job, raw = wire.prepare(client.capability, intent)
-        headers = {"Authorization": "Bearer " + client.capability.token, "X-Nonce": "a" * 64}
+        headers = {
+            "Authorization": "Bearer " + client.capability.token,
+            "X-Nonce": "a" * 64,
+            "X-Deadline": str(channel.until),
+        }
         for extra in (
             {"Authorization": "Bearer wrong"},
             {"Transfer-Encoding": "chunked"},
@@ -539,8 +549,11 @@ def test_consumed_and_expired_attempt(rehearsal):
         handler.proof = (proof, 1)
         message = ch.attempt(proof, "GET", handler.path, identity(job, intent), "", b"")
         handler.headers["X-Proof"] = caller.sign(message).hex()
+        checkpoints = []
+        receiver.authority.checkpoint = checkpoints.append
         with pytest.raises(ValueError, match="invalid rehearsal input"):
             handler.dispatch()
+        assert not checkpoints  # Expired proofs must stop before any owner waits.
         assert handler.proof is None and handler.close_connection
 
 
@@ -578,7 +591,7 @@ def test_interrupted_control(rehearsal, operation, cut):
             assert answer.reason == "ready"
 
 
-def test_manifest_close_refuses_reconnect():
+def test_manifest_close_refuses_reconnect(rehearsal):
     import secrets
     from http.client import NotConnected
     from threading import Thread
@@ -587,7 +600,7 @@ def test_manifest_close_refuses_reconnect():
     import httpx
     import v1e_channel as ch
     from cryptography.exceptions import InvalidSignature
-    from v1e_fixture import Loopback
+    from v1e_fixture import Loopback, opened
 
     connections, posts = [], []
 
@@ -605,7 +618,11 @@ def test_manifest_close_refuses_reconnect():
             posts.append(self.rfile.read(int(self.headers["Content-Length"])))
             self.send(400, b"")
 
-    with Loopback(("127.0.0.1", 0), ClosingManifest) as server:
+    with (
+        opened(rehearsal[0][0]) as (receiver, _),
+        Loopback(("127.0.0.1", 0), ClosingManifest) as server,
+    ):
+        server.receiver = receiver
         server.signer = Ed25519PrivateKey.generate()
         server.cap = SimpleNamespace(token=secrets.token_urlsafe(32))
         server.grant, server.manifest, server.until = "run", b"{}", 2**62

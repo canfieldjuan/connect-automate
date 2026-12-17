@@ -71,6 +71,7 @@ jobs:
           tests/test_lead_form_record.py
           tests/test_lead_form_runtime.py
           tests/test_v1e_receiver.py
+          tests/test_v1e_authority.py
           tests/test_lead_custody_protocol.py
           tests/test_lead_custody_status.py
           tests/test_lead_custody_status_process.py

@@ -1,8 +1,8 @@
 """Automate side of the isolated rehearsal. No source bytes in the job index."""
 
 import sqlite3
-import time
 from contextlib import closing, contextmanager
+from datetime import datetime
 from hashlib import sha256
 
 from v1e_wire import Recovery, require, response
@@ -141,13 +141,14 @@ def policy(req):
 
 
 class Receiver:
-    def __init__(self, hand, jobs, scope, deadline, checkpoint=lambda _: None):
-        self.hand, self.jobs, self.scope, self.deadline = hand, jobs, scope, deadline
+    def __init__(self, hand, jobs, authority, deadline, checkpoint=lambda _: None):
+        self.hand, self.jobs, self.scope, self.deadline = hand, jobs, authority.scope, deadline
+        self.authority = authority
         self.checkpoint = checkpoint
 
     def current(self):
-        require(time.time_ns() < self.scope["until"])
-        self.hand._check_runtime()
+        with self.authority.effect("check"):
+            self.hand._check_runtime()
 
     def authorize(self, req):
         self.current()
@@ -204,12 +205,14 @@ class Receiver:
         if row is None:
             self.checkpoint("before_mapping")
             try:
-                self.jobs.claim(job, req)
+                with self.authority.effect("claim"):
+                    self.jobs.claim(job, req)
             except sqlite3.IntegrityError:
                 return 200, response(job, encode(unresolved(req, "conflict")))
             self.checkpoint("mapped")
         try:
-            result = self.apply(req, raw)
+            with self.authority.writing(lambda owner, db: self.recheck(req, owner, db)):
+                result = self.apply(req, raw)
         except (LeadRecordConflict, SourceStoreConflict):
             result = unresolved(req, "conflict")
         except SourceAuthenticationError:
@@ -218,9 +221,34 @@ class Receiver:
             return 200, response(job, encode(unresolved(req, "unknown")))
         self.checkpoint("effect")
         answer = response(job, encode(result))
-        self.jobs.finish(job.job_id, answer)
+        with self.authority.effect("finish"):
+            self.jobs.finish(job.job_id, answer)
         self.checkpoint("answered")
         return 200, answer
+
+    def recheck(self, req, owner, db):
+        # Source owns the fence under its writer lock. Reuse its persisted
+        # reservation and policy after waiting for the revocation lock.
+        if owner == "source":
+            if req.operation == "prepare":
+                require(self.hand.clock() < datetime.fromisoformat(self.deadline))
+            elif req.operation == "upload":
+                store = self.hand._owner
+                prepared, deadline = store._custody_intent(db, req.handoff_id)
+                store._capture_eligible(
+                    db, prepared, req.payload.capture, deadline, self.hand.clock()
+                )
+            return
+        # Downstream writes can race settlement after the retained read.
+        capture = req.payload.capture
+        facts = self.hand.custody.observe(
+            handoff_id=req.handoff_id,
+            scope=req.scope,
+            enrolled_machine_id=req.enrolled_machine_id,
+            capture=capture,
+        )
+        self.generation(req, facts)
+        require(self.hand.clock() < datetime.fromisoformat(capture.recovery_deadline))
 
     def apply(self, req, raw):
         match req.operation:

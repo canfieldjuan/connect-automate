@@ -1,11 +1,14 @@
 """Single-use rehearsal proof over one real HTTP/1.1 loopback connection."""
 
 import secrets
+import socket
 import sqlite3
 import time
+from contextlib import contextmanager, suppress
 from hashlib import sha256
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler
+from threading import Timer
 
 import httpx
 from cryptography.exceptions import InvalidSignature
@@ -13,11 +16,29 @@ from v1e_receiver import identity
 from v1e_wire import decode, require
 
 from connect_automate import connect as c
+from connect_automate.automate.host import AutomateLicenseError
 from connect_automate.lead_intake.source import MAX_SOURCE_BYTES, _canonical
 
 MANIFEST = "/v2/manifest"
 JOBS = "/v2/jobs"
 LIMIT = MAX_SOURCE_BYTES + 65536
+WINDOW_NS = 5_000_000_000
+
+
+@contextmanager
+def bounded_socket(sock, deadline):
+    # A per-read timeout alone resets on each incoming byte, including HTTP headers.
+    def interrupt():
+        with suppress(OSError):
+            sock.shutdown(socket.SHUT_RDWR)
+
+    timer = Timer((deadline - time.time_ns()) / 1e9, interrupt)
+    timer.start()
+    try:
+        yield
+    finally:
+        timer.cancel()
+        timer.join()
 
 
 def digest(blob):
@@ -119,6 +140,11 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 5
     proof = None
 
+    def handle(self):
+        self.stop_at = time.time_ns() + WINDOW_NS
+        with bounded_socket(self.connection, self.stop_at), suppress(ConnectionError, TimeoutError):
+            super().handle()
+
     def log_message(self, *args):
         pass
 
@@ -151,12 +177,18 @@ class Handler(BaseHTTPRequestHandler):
         if (self.command, self.path) == ("GET", MANIFEST):
             self.close_connection = False
             salt = secrets.token_hex(32)
-            expires = min(time.time_ns() + 5_000_000_000, s.until)
+            expires = min(self.stop_at, int(self.one("X-Deadline")), s.until)
             proof = challenge(s.grant, self.one("X-Nonce"), salt, expires, s.manifest)
             self.proof = (proof, expires)
-            return self.send(
-                200, s.manifest, Salt=salt, Expires=str(expires), Proof=s.signer.sign(proof).hex()
-            )
+            signature = s.signer.sign(proof).hex()
+            with s.receiver.authority.attempt(expires), s.receiver.authority.effect("manifest"):
+                return self.send(
+                    200,
+                    s.manifest,
+                    Salt=salt,
+                    Expires=str(expires),
+                    Proof=signature,
+                )
         self.close_connection = True
         proof, expires = self.proof
         self.proof = None
@@ -174,11 +206,14 @@ class Handler(BaseHTTPRequestHandler):
             job, req, raw = unpack(s.cap, media, body, s.receiver.jobs.intent)
             require(identity(job, req) == fingerprint)
         budget(expires, s.until)
-        if self.command == "POST":
-            status, result = s.receiver.post(job, req, raw)
-        else:
-            status, result = s.receiver.get(s.cap, job_id, fingerprint)
-        self.send(status, result, Proof=s.signer.sign(reply(request, status, result)).hex())
+        with s.receiver.authority.attempt(expires):
+            if self.command == "POST":
+                status, result = s.receiver.post(job, req, raw)
+            else:
+                status, result = s.receiver.get(s.cap, job_id, fingerprint)
+            signature = s.signer.sign(reply(request, status, result)).hex()
+            with s.receiver.authority.effect("reply"):
+                self.send(status, result, Proof=signature)
 
     def do_GET(self):
         try:
@@ -192,6 +227,7 @@ class Handler(BaseHTTPRequestHandler):
             c.ConnectError,
             RecursionError,
             sqlite3.Error,
+            AutomateLicenseError,
         ):
             self.send_error(400)
 
@@ -210,40 +246,57 @@ class Channel(httpx.BaseTransport):
             until,
         )
         self.fingerprint = None
+        self.discovery_deadline = None
 
     def handle_request(self, request):
-        conn = HTTPConnection("127.0.0.1", self.port, timeout=5)
+        path = request.url.raw_path.decode()
+        deadline = self.discovery_deadline
+        if deadline is None:
+            deadline = time.time_ns() + WINDOW_NS
+        self.discovery_deadline = deadline if path == MANIFEST else None
+        remaining = deadline - time.time_ns()
+        require(remaining > 0)
+        conn = HTTPConnection("127.0.0.1", self.port, timeout=remaining / 1e9)
         conn.auto_open = 0
         try:
             conn.connect()
-            auth = request.headers["authorization"]
-            nonce = secrets.token_hex(32)
-            conn.request("GET", MANIFEST, headers={"Authorization": auth, "X-Nonce": nonce})
-            response = conn.getresponse()
-            manifest = response.read(c.MAX_MANIFEST_BYTES + 1)
-            expires = int(response.headers["X-Expires"])
-            proof = challenge(self.grant, nonce, response.headers["X-Salt"], expires, manifest)
-            verify(self.receiver, response.headers["X-Proof"], proof)
-            budget(expires, self.until)
-            path = request.url.raw_path.decode()
-            if path == MANIFEST:
-                return httpx.Response(200, content=manifest, headers=response.headers.items())
-            body = request.read()
-            media = request.headers.get("Content-Type", "")
-            message = attempt(proof, request.method, path, self.fingerprint, media, body)
-            headers = {
-                "Authorization": auth,
-                "X-Identity": self.fingerprint,
-                "X-Proof": self.signer.sign(message).hex(),
-            }
-            if media:
-                headers["Content-Type"] = media
-            conn.request(request.method, path, body=body or None, headers=headers)
-            response = conn.getresponse()
-            data = response.read(c.MAX_GENERIC_STATUS_BYTES + 1)
-            verify(
-                self.receiver, response.headers["X-Proof"], reply(message, response.status, data)
-            )
-            return httpx.Response(response.status, content=data, headers=response.headers.items())
+            with bounded_socket(conn.sock, deadline):
+                return self.exchange(conn, request, path, deadline)
         finally:
             conn.close()
+
+    def exchange(self, conn, request, path, deadline):
+        auth = request.headers["authorization"]
+        nonce = secrets.token_hex(32)
+        conn.request(
+            "GET",
+            MANIFEST,
+            headers={"Authorization": auth, "X-Nonce": nonce, "X-Deadline": str(deadline)},
+        )
+        response = conn.getresponse()
+        manifest = response.read(c.MAX_MANIFEST_BYTES + 1)
+        if response.status != 200:
+            raise InvalidSignature
+        expires = int(response.headers["X-Expires"])
+        proof = challenge(self.grant, nonce, response.headers["X-Salt"], expires, manifest)
+        verify(self.receiver, response.headers["X-Proof"], proof)
+        budget(expires, min(self.until, deadline))
+        if path == MANIFEST:
+            return httpx.Response(200, content=manifest, headers=response.headers.items())
+        body = request.read()
+        media = request.headers.get("Content-Type", "")
+        message = attempt(proof, request.method, path, self.fingerprint, media, body)
+        headers = {
+            "Authorization": auth,
+            "X-Identity": self.fingerprint,
+            "X-Proof": self.signer.sign(message).hex(),
+        }
+        if media:
+            headers["Content-Type"] = media
+        budget(expires, self.until)
+        conn.request(request.method, path, body=body or None, headers=headers)
+        response = conn.getresponse()
+        data = response.read(c.MAX_GENERIC_STATUS_BYTES + 1)
+        verify(self.receiver, response.headers["X-Proof"], reply(message, response.status, data))
+        budget(expires, self.until)
+        return httpx.Response(response.status, content=data, headers=response.headers.items())
