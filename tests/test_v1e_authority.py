@@ -442,19 +442,46 @@ def test_discovery_uses_dispatch_budget(rehearsal, monkeypatch):
     assert pair[1].report[0] == (0, 0, 0)
 
 
-def test_interrupt_blocked_socket():
+@pytest.mark.parametrize("mode", ["direct", "buffered"])
+def test_interrupt_blocked_socket(mode):
     import socket
     import time
 
-    from v1e_channel import bounded_socket
+    from v1e_channel import DeadlineSocket
 
     reader, writer = socket.socketpair()
-    with reader, writer, bounded_socket(reader, time.time_ns() + 100_000_000):
-        reader.settimeout(2)
-        try:
-            assert reader.recv(1) == b""
-        except OSError as exc:
-            assert getattr(exc, "winerror", None) in {10053, 10054, 10058}
+    with reader, writer, DeadlineSocket(reader, time.time_ns() + 100_000_000) as bounded:
+        bounded.settimeout(2)
+        started = time.monotonic()
+        with bounded.makefile("rb") as stream, pytest.raises(TimeoutError):
+            if mode == "direct":
+                bounded.recv(1)
+            else:
+                stream.read(1)
+        assert time.monotonic() - started < 1
+
+
+@pytest.mark.parametrize("operation", ["receive", "send"])
+def test_expired_socket_stops_ready_io(operation):
+    import socket
+    import time
+
+    from v1e_channel import DeadlineSocket
+
+    reader, writer = socket.socketpair()
+    with reader, writer, DeadlineSocket(reader, time.time_ns() + 5_000_000_000) as bounded:
+        writer.sendall(b"xy")
+        buf = bytearray(1)
+        assert bounded.recv_into(buf) == 1 and buf == b"x"
+        bounded.sendall(b"y")
+        assert writer.recv(1) == b"y"
+        bounded.deadline = time.time_ns()
+        with pytest.raises(TimeoutError, match="offline dispatch expired"):
+            if operation == "receive":
+                bounded.recv_into(buf)
+            else:
+                bounded.sendall(b"z")
+        assert buf == b"x"
 
 
 @pytest.mark.parametrize("cut", ["server", "caller", "grant", "manifest", "reply", "missing"])
@@ -484,7 +511,8 @@ def test_handler_limits_and_refusals(rehearsal, monkeypatch, cut):
             signer=Ed25519PrivateKey.from_private_bytes(case["signer"]),
         )
         h.send = lambda status, body, **kw: sent.append((status, kw))
-        h.command, h.path, h.stop_at = "GET", ch.MANIFEST, early if cut == "server" else late
+        h.command, h.path = "GET", ch.MANIFEST
+        h.connection = SimpleNamespace(deadline=early if cut == "server" else late)
         h.headers = HTTPMessage()
         h.headers["Authorization"] = "Bearer " + cap.token
         h.headers["X-Nonce"] = "a" * 64
@@ -590,6 +618,7 @@ def test_changed_signed_reply(rehearsal):
 def test_deadline_interrupts_slow_headers(rehearsal, monkeypatch, side):
     import socket
     from http.client import HTTPException
+    from socketserver import StreamRequestHandler
     from threading import Event, Thread
 
     import httpx
@@ -607,7 +636,7 @@ def test_deadline_interrupts_slow_headers(rehearsal, monkeypatch, side):
                 sock.sendall(b"x")
             finished.set()
 
-    class Slow(ch.Handler):
+    class Slow(StreamRequestHandler):
         def handle(self):
             self.connection.recv(4096)
             drip(self.connection)
@@ -696,3 +725,84 @@ def test_busy_commit_must_reauthorize(rehearsal):
         request, control = wire.prepare(cap, resume)
         receiver.post(request, resume, control)
         assert counts(receiver, workflow) == (1, 1, 1)
+
+
+def test_idle_after_manifest(rehearsal):
+    """The signed attempt may end before the receiver's own connection window."""
+    import time
+    from http.client import HTTPConnection
+
+    from v1e_channel import MANIFEST
+
+    setup, _, _, _ = rehearsal
+    with running(*setup) as (client, channel):
+        conn = HTTPConnection("127.0.0.1", channel.port, timeout=2)
+        try:
+            deadline = time.time_ns() + 600_000_000
+            conn.request(
+                "GET",
+                MANIFEST,
+                headers={
+                    "Authorization": "Bearer " + client.capability.token,
+                    "X-Nonce": "a" * 64,
+                    "X-Deadline": str(deadline),
+                },
+            )
+            response = conn.getresponse()
+            assert response.status == 200
+            assert int(response.headers["X-Expires"]) == deadline
+            response.read()
+            assert conn.sock.recv(1) == b""
+        finally:
+            conn.close()
+    assert channel.report[0] == (0, 0, 0)
+
+
+def test_reply_body_obeys_shorter_manifest(rehearsal):
+    import time
+    from threading import Event, Thread
+
+    import httpx
+    import v1e_channel as ch
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from v1e_fixture import Loopback
+
+    (case, _, caller), intent, _, _ = rehearsal
+    signer = Ed25519PrivateKey.from_private_bytes(case["signer"])
+    waiting, release = Event(), Event()
+
+    class Stall(ch.Handler):
+        def do_GET(self):
+            if self.path == ch.MANIFEST:
+                expires = time.time_ns() + 600_000_000
+                proof = ch.challenge("run", self.one("X-Nonce"), "salt", expires, b"{}")
+                self.send(
+                    200, b"{}", Salt="salt", Expires=str(expires), Proof=signer.sign(proof).hex()
+                )
+                return
+            self.close_connection = True
+            self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{")
+            waiting.set()
+            release.wait(2)
+
+    with Loopback(("127.0.0.1", 0), Stall) as server:
+        server.timeout = 3
+        worker = Thread(target=server.handle_request)
+        worker.start()
+        try:
+            channel = ch.Channel(
+                server.server_address[1], "run", caller, signer.public_key(), case["scope"]["until"]
+            )
+            channel.fingerprint = "a" * 64
+            request = httpx.Request(
+                "GET",
+                f"http://127.0.0.1:{channel.port}{ch.JOBS}/{intent.job_id}",
+                headers={"Authorization": "Bearer synthetic"},
+            )
+            with pytest.raises(TimeoutError):
+                channel.handle_request(request)
+            assert waiting.is_set()
+        finally:
+            release.set()
+            worker.join(4)
+        assert not worker.is_alive()

@@ -4,11 +4,10 @@ import secrets
 import socket
 import sqlite3
 import time
-from contextlib import contextmanager, suppress
+from contextlib import suppress
 from hashlib import sha256
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler
-from threading import Timer
 
 import httpx
 from cryptography.exceptions import InvalidSignature
@@ -25,20 +24,33 @@ LIMIT = MAX_SOURCE_BYTES + 65536
 WINDOW_NS = 5_000_000_000
 
 
-@contextmanager
-def bounded_socket(sock, deadline):
-    # A per-read timeout alone resets on each incoming byte, including HTTP headers.
-    def interrupt():
-        with suppress(OSError):
-            sock.shutdown(socket.SHUT_RDWR)
+class DeadlineSocket(socket.socket):
+    """Take ownership of a connected socket before either peer creates a file wrapper."""
 
-    timer = Timer((deadline - time.time_ns()) / 1e9, interrupt)
-    timer.start()
-    try:
-        yield
-    finally:
-        timer.cancel()
-        timer.join()
+    def __init__(self, sock, deadline):
+        super().__init__(sock.family, sock.type, sock.proto, fileno=sock.detach())
+        self.deadline = deadline
+
+    def _arm(self):
+        # A shutdown from a timer thread need not wake a pending Windows read.
+        # Bound the blocking operation itself, even after partial progress.
+        remaining = self.deadline - time.time_ns()
+        if remaining <= 0:
+            raise TimeoutError("offline dispatch expired")
+        self.settimeout(remaining / 1e9)
+
+    def recv(self, *args, **kwargs):
+        self._arm()
+        return super().recv(*args, **kwargs)
+
+    def recv_into(self, *args, **kwargs):
+        # SocketIO uses recv_into for every refill of HTTP headers and bodies.
+        self._arm()
+        return super().recv_into(*args, **kwargs)
+
+    def sendall(self, *args, **kwargs):
+        self._arm()
+        return super().sendall(*args, **kwargs)
 
 
 def digest(blob):
@@ -137,13 +149,14 @@ def unpack(cap, media, body, lookup):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    timeout = 5
     proof = None
 
-    def handle(self):
-        self.stop_at = time.time_ns() + WINDOW_NS
-        with bounded_socket(self.connection, self.stop_at), suppress(ConnectionError, TimeoutError):
-            super().handle()
+    def __init__(self, request, client_address, server):
+        with (
+            DeadlineSocket(request, time.time_ns() + WINDOW_NS) as bounded,
+            suppress(ConnectionError, TimeoutError),
+        ):
+            super().__init__(bounded, client_address, server)
 
     def log_message(self, *args):
         pass
@@ -177,7 +190,8 @@ class Handler(BaseHTTPRequestHandler):
         if (self.command, self.path) == ("GET", MANIFEST):
             self.close_connection = False
             salt = secrets.token_hex(32)
-            expires = min(self.stop_at, int(self.one("X-Deadline")), s.until)
+            expires = min(self.connection.deadline, int(self.one("X-Deadline")), s.until)
+            self.connection.deadline = expires
             proof = challenge(s.grant, self.one("X-Nonce"), salt, expires, s.manifest)
             self.proof = (proof, expires)
             signature = s.signer.sign(proof).hex()
@@ -260,12 +274,13 @@ class Channel(httpx.BaseTransport):
         conn.auto_open = 0
         try:
             conn.connect()
-            with bounded_socket(conn.sock, deadline):
-                return self.exchange(conn, request, path, deadline)
+            conn.sock = DeadlineSocket(conn.sock, deadline)
+            return self.exchange(conn, request, path, deadline)
         finally:
             conn.close()
 
     def exchange(self, conn, request, path, deadline):
+        transport = conn.sock
         auth = request.headers["authorization"]
         nonce = secrets.token_hex(32)
         conn.request(
@@ -281,6 +296,7 @@ class Channel(httpx.BaseTransport):
         proof = challenge(self.grant, nonce, response.headers["X-Salt"], expires, manifest)
         verify(self.receiver, response.headers["X-Proof"], proof)
         budget(expires, min(self.until, deadline))
+        transport.deadline = expires
         if path == MANIFEST:
             return httpx.Response(200, content=manifest, headers=response.headers.items())
         body = request.read()
